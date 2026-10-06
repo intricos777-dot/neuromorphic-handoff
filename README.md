@@ -190,6 +190,77 @@ repo/
 - All git operations are explicit and user-controlled
 - Suitable for private repos (intricos777-dot)
 
+## Void Workspace Integration
+
+`void_torch_bridge.py` (symlinked as `~/.hermes/scripts/void-torch`) connects the
+Void editor workspace to the torch system. It reads files from the Void workspace
+via the void-bridge HTTP API and creates torches, and deploys torches back into
+the workspace.
+
+```bash
+# Create a torch from Void workspace files
+void-torch create my-project \
+    lia-void-workspace/README.md \
+    lia-void-workspace/package.json \
+    --description "My project handoff"
+
+# Deploy a torch back into the Void workspace
+void-torch deploy my-project --path lia-void-workspace/output
+
+# Sync additional files to an existing torch
+void-torch sync my-project lia-void-workspace/src/config.mjs
+
+# Read/write/search/tree directly via void-bridge
+void-torch read lia-void-workspace/README.md
+void-torch write lia-void-workspace/output/notes.md "Hello from torch"
+void-torch search "pattern" --path lia-void-workspace
+void-torch tree --path lia-void-workspace --depth 2
+```
+
+The bridge uses the void-bridge token stored at `~/.hermes/torches/.void_bridge_token`
+(0600). The token is read from the running void-bridge process and kept in sync.
+
+## MCP Surface
+
+`torch_mcp_server.py` exposes both sides — torch operations *and* Void workspace
+access — as 13 MCP tools, so the editor and any MCP client reach the handoff
+pipeline as first-class tools instead of shelling out to the CLI.
+
+```bash
+python3 torch_mcp_server.py        # stdio transport
+```
+
+| Tool | What |
+|---|---|
+| `torch_list`, `torch_status` | inspect the handoff store |
+| `torch_create`, `torch_sync`, `torch_deploy` | move files Void ⇄ torch |
+| `torch_add_agent`, `torch_set_direction` | agent chain + direction |
+| `torch_pack` | archive for transport |
+| `void_read`, `void_write`, `void_search`, `void_tree`, `void_health` | workspace access via void-bridge |
+
+### Wiring
+
+Registered in both clients:
+
+- **Void** — `~/.void-editor/mcp.json`. Void watches this file and spawns the
+  server itself; no restart needed after editing.
+- **Hermes** — `hermes mcp add torch-handoff --command <python> --args <server>`,
+  landing in `~/.hermes/config.yaml` under `mcp_servers`.
+
+Both use the void-bridge venv's Python (`~/Projects/void-bridge/.venv/bin/python`),
+which has the `mcp` SDK. No token is written into either config — the server
+reads the 0600 token file.
+
+### Server contract
+
+Two rules this server must keep, both learned the hard way:
+
+1. **Nothing may print to stdout.** stdout is the JSON-RPC channel; a stray
+   `print()` corrupts the stream. Diagnostics go to stderr (`_log`).
+2. **Tools must never raise.** An uncaught exception becomes
+   `UnexpectedToolError` and tears down the response stream for the session.
+   Every tool body is wrapped in `_safe`, which returns `{"error": ...}` JSON.
+
 ## Future Enhancements
 
 - [ ] WebSocket bridge for real-time agent-to-agent handoffs
