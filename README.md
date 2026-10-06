@@ -242,14 +242,56 @@ python3 torch_mcp_server.py        # stdio transport
 
 Registered in both clients:
 
-- **Void** — `~/.void-editor/mcp.json`. Void watches this file and spawns the
-  server itself; no restart needed after editing.
 - **Hermes** — `hermes mcp add torch-handoff --command <python> --args <server>`,
-  landing in `~/.hermes/config.yaml` under `mcp_servers`.
+  landing in `~/.hermes/config.yaml` under `mcp_servers`. **Verified working**:
+  `hermes mcp test` connects and all 13 tools execute live.
+- **Void** — `~/.void-editor/mcp.json`. **Status: spawns but does not connect.**
 
-Both use the void-bridge venv's Python (`~/Projects/void-bridge/.venv/bin/python`),
-which has the `mcp` SDK. No token is written into either config — the server
-reads the 0600 token file.
+Void's config schema is stricter than the common `mcpServers` shape. Its stdio
+entry requires an explicit `type` discriminator:
+
+```json
+{
+  "mcpServers": {
+    "torch-handoff": {
+      "type": "stdio",
+      "command": "/home/livings/Projects/void-bridge/.venv/bin/python",
+      "args": ["/home/livings/Projects/neuromorphic-handoff/torch_mcp_server.py"],
+      "env": { "VOID_BRIDGE_ROOT": "/home/livings/Projects" }
+    }
+  }
+}
+```
+
+Allowed keys for the stdio variant: `type`, `command`, `args`, `envFile`, `env`
+— `additionalProperties: false`, so extra keys are rejected. Void also accepts
+`<workspaceFolder>/.vscode/mcp.json`, and knows `mcp.json` from Cursor
+(`~/.cursor/mcp.json`) and Windsurf (`~/.codeium/windsurf/mcp_config.json`).
+
+Both clients use the void-bridge venv's Python
+(`~/Projects/void-bridge/.venv/bin/python`), which has the `mcp` SDK. No token
+is written into either config — the server reads the 0600 token file.
+
+#### Open issue: Void child processes have no stdio channel
+
+Void picks the config up (it watches the file and spawns a child on change),
+but the child gets **stdin and stdout both bound to `/dev/null`** instead of a
+pipe pair, so no JSON-RPC can flow. Evidence:
+
+- Void-spawned child: 112 fds, all inherited from the Electron renderer;
+  `fd 0 -> /dev/null`, `fd 1 -> /dev/null`, no pipe pair.
+- Hermes-spawned child, same command: 8 fds with `pipe:[…]` on 6/7 — works.
+- Void's own state store (`state.vscdb`) has zero entries for the server; the
+  renderer log never shows an MCP `initialize` handshake.
+
+Void *does* ship a real MCP client (an `initialize` handshake with
+`LATEST_PROTOCOL_VERSION` and a 5s timeout in the workbench bundle), so the
+capability exists — the wiring is what fails. The renderer has also been
+running since before the config file existed.
+
+**Untested fix:** restarting Void. Not done automatically, because restarting
+someone's editor is their call. Commands Void exposes that may avoid it:
+`mcp.restartServer`, `mcp.resetTrust`, `mcp.resetCachedTools`.
 
 ### Server contract
 
