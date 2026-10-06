@@ -18,23 +18,50 @@ Hermes ──> Torch ──> OpenCode ──> Torch ──> Copilot ──> Git
 ## Tools
 
 ### `torch.py` — Hermes/Opencode Side
-Location: `~/.hermes/scripts/torch` or `./neuromorphic-handoff/torch.py`
+
+Single source of truth is `torch.py` in this repo. `~/.hermes/scripts/torch` is a
+**symlink** to it, not a copy:
+
+```bash
+ls -l ~/.hermes/scripts/torch
+# -> torch -> /home/livings/Projects/neuromorphic-handoff/torch.py
+```
+
+This is deliberate. An earlier copy drifted from the committed file until they
+were two different implementations: the committed one exported a class the rest
+of the repo did not import, and the deployed one had lost its size limits and
+gained an unfiltered `tar.extractall()`. A symlink makes that class of bug
+impossible. Edit here, and both paths change together.
+
+If the repo moves, re-point with `./install.sh`.
 
 ```bash
 # Create a torch (package files for handoff)
 torch create darksouls-torch \
     ~/DarkSoulsRemakeTrilogy/Source/DarkSouls1/Public/DarkSouls1.Content.h \
-    ~/DarkSoulsRemakeTrilogy/Source/DarkSouls1/Private/DarkSouls1.EngineSubsystems.cpp
+    ~/DarkSoulsRemakeTrilogy/Source/DarkSouls1/Private/DarkSouls1.EngineSubsystems.cpp \
+    --description "DS1 combat system"
 
-# Pack into .torch archive for transport
+# Record who has carried it
+torch add-agent darksouls-torch opencode
+
+# Add another payload file to an existing torch
+torch add-file darksouls-torch ~/notes.md
+
+# Pack / unpack for transport
 torch pack darksouls-torch
+torch unpack darksouls-torch.tar.gz
 
-# Show torch status
-torch status darksouls-torch
+# Copy a torch's files into a repo and drop a session context file
+torch deploy darksouls-torch /path/to/repo
 
-# Generate git commands for Copilot storage
-torch commands darksouls-torch https://github.com/user/repo.git main
+# Inspect
+torch status darksouls-torch   # JSON
+torch list                     # all torches
 ```
+
+Limits are enforced: 10MB per file, 100 files per torch.
+`unpack` refuses absolute paths, `..` traversal, symlinks and device nodes.
 
 ### `opencode_bridge.py` — OpenCode Integration
 Prepares a repo for OpenCode by loading torch files and creating a session context.
