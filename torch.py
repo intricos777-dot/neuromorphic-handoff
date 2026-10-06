@@ -23,7 +23,6 @@ import re
 import shutil
 import sys
 import tarfile
-import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -32,6 +31,10 @@ from pathlib import Path
 TORCH_DIR = Path(os.environ.get("TORCH_DIR", Path.home() / ".hermes" / "torches"))
 ALLOWED_FILENAME_CHARS = re.compile(r'^[a-zA-Z0-9_.\-]+$')
 PROJECT_NAME_PATTERN = re.compile(r'^[a-zA-Z0-9_\-]+$')
+
+MAX_PROJECT_LEN = 64
+MAX_FILE_COUNT = 100
+MAX_FILE_SIZE = 10 * 1024 * 1024  # 10MB
 
 # ------------------------------------------------------------------ errors
 
@@ -51,6 +54,10 @@ def validate_project_name(name: str) -> str:
             f"Invalid project name: {name!r}. "
             "Use only letters, numbers, underscores, and hyphens."
         )
+    if len(name) > MAX_PROJECT_LEN:
+        raise ValueError(
+            f"Project name too long ({len(name)} chars, max {MAX_PROJECT_LEN})."
+        )
     return name
 
 
@@ -62,6 +69,89 @@ def validate_filename(filename: str) -> str:
             "Use only letters, numbers, dots, underscores, and hyphens."
         )
     return filename
+
+
+def validate_file_path(file_path: str, base_dir: Path | None = None) -> Path:
+    """Resolve a source file, enforcing containment, type and size limits."""
+    src = Path(file_path).resolve()
+
+    if base_dir is not None:
+        try:
+            src.relative_to(Path(base_dir).resolve())
+        except ValueError:
+            raise ValueError(
+                f"File path outside allowed directory: {file_path}"
+            )
+
+    if not src.exists():
+        raise FileNotFoundError(f"File not found: {file_path}")
+
+    if src.is_dir():
+        raise ValueError(f"Directories not supported as torch files: {file_path}")
+
+    if not src.is_file():
+        raise ValueError(f"Not a regular file: {file_path}")
+
+    size = src.stat().st_size
+    if size > MAX_FILE_SIZE:
+        raise ValueError(
+            f"File too large: {file_path} ({size} bytes, max {MAX_FILE_SIZE})"
+        )
+
+    validate_filename(src.name)
+    return src
+
+
+_TOML_UNESCAPE_RE = re.compile(r"\\(.)")
+_TOML_UNESCAPES = {'"': '"', "\\": "\\", "n": "\n", "r": "\r", "t": "\t"}
+
+
+def _toml_escape(value: str) -> str:
+    """Escape a string for a TOML basic (double-quoted) string."""
+    out = str(value)
+    out = out.replace("\\", "\\\\")
+    out = out.replace('"', '\\"')
+    out = out.replace("\n", "\\n")
+    out = out.replace("\r", "\\r")
+    out = out.replace("\t", "\\t")
+    return out
+
+
+def _toml_unescape(value: str) -> str:
+    """Reverse _toml_escape. Single pass so '\\\\n' stays a literal backslash+n."""
+    return _TOML_UNESCAPE_RE.sub(
+        lambda m: _TOML_UNESCAPES.get(m.group(1), "\\" + m.group(1)), value
+    )
+
+
+def _safe_extract(tar: tarfile.TarFile, dest: Path) -> None:
+    """
+    Extract a tar archive without letting members escape `dest`.
+
+    Rejects absolute paths, '..' traversal, and any link or device node.
+    Uses the stdlib 'data' filter as well when the runtime provides it.
+    """
+    dest = dest.resolve()
+    for member in tar.getmembers():
+        name = member.name
+        if name.startswith("/") or os.path.isabs(name):
+            raise TorchError(f"Refusing absolute path in archive: {name!r}")
+        if ".." in Path(name).parts:
+            raise TorchError(f"Refusing path traversal in archive: {name!r}")
+        if member.issym() or member.islnk():
+            raise TorchError(f"Refusing link member in archive: {name!r}")
+        if not (member.isfile() or member.isdir()):
+            raise TorchError(f"Refusing special member in archive: {name!r}")
+        target = (dest / name).resolve()
+        try:
+            target.relative_to(dest)
+        except ValueError:
+            raise TorchError(f"Refusing member escaping destination: {name!r}")
+
+    if hasattr(tarfile, "data_filter"):
+        tar.extractall(dest, filter="data")
+    else:
+        tar.extractall(dest)
 
 
 # ------------------------------------------------------------------ torch class
@@ -81,24 +171,41 @@ class NeuromorphicTorch:
 
     def _load_metadata(self) -> None:
         """Load metadata from torch.toml if it exists."""
-        if self.metadata_file.exists():
-            for line in self.metadata_file.read_text().splitlines():
-                line = line.strip()
-                if "=" in line and not line.startswith("#"):
-                    key, val = line.split("=", 1)
-                    self._metadata[key.strip()] = val.strip().strip('"')
+        if not self.metadata_file.exists():
+            return
+        for line in self.metadata_file.read_text().splitlines():
+            line = line.strip()
+            if "=" not in line or line.startswith("#"):
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip()
+            if key == "agents":
+                # agents is a JSON array, not a quoted string. Parsing it as a
+                # plain string made add_agent() fail with
+                # "'str' object has no attribute 'append'".
+                try:
+                    parsed = json.loads(val)
+                except json.JSONDecodeError:
+                    parsed = []
+                self._metadata[key] = parsed if isinstance(parsed, list) else []
+            else:
+                self._metadata[key] = _toml_unescape(val.strip('"'))
 
     def _save_metadata(self) -> None:
         """Save metadata to torch.toml."""
         self.torch_dir.mkdir(parents=True, exist_ok=True)
+        agents = self._metadata.get("agents", [])
+        if not isinstance(agents, list):
+            agents = []
         lines = [
-            f'torch_id = "{self._metadata.get("torch_id", "")}"',
-            f'project = "{self.project}"',
-            f'created_at = "{self._metadata.get("created_at", "")}"',
-            f'description = "{self._metadata.get("description", "")}"',
-            f'file_count = "{self._metadata.get("file_count", "0")}"',
-            f'agents = {json.dumps(self._metadata.get("agents", []))}',
-            f'direction = "{self._metadata.get("direction", "outbound")}"',
+            f'torch_id = "{_toml_escape(self._metadata.get("torch_id", ""))}"',
+            f'project = "{_toml_escape(self.project)}"',
+            f'created_at = "{_toml_escape(self._metadata.get("created_at", ""))}"',
+            f'description = "{_toml_escape(self._metadata.get("description", ""))}"',
+            f'file_count = "{_toml_escape(self._metadata.get("file_count", "0"))}"',
+            f'agents = {json.dumps(agents)}',
+            f'direction = "{_toml_escape(self._metadata.get("direction", "outbound"))}"',
         ]
         self.metadata_file.write_text("\n".join(lines) + "\n")
         os.chmod(self.metadata_file, 0o600)
@@ -113,11 +220,15 @@ class NeuromorphicTorch:
 
     @property
     def agents(self) -> list:
-        return self._metadata.get("agents", [])
+        agents = self._metadata.get("agents", [])
+        return agents if isinstance(agents, list) else []
 
     @property
     def file_count(self) -> int:
-        return int(self._metadata.get("file_count", "0"))
+        try:
+            return int(self._metadata.get("file_count", "0"))
+        except (TypeError, ValueError):
+            return 0
 
     @property
     def direction(self) -> str:
@@ -125,10 +236,14 @@ class NeuromorphicTorch:
 
     def create(self, files: list[str], description: str = "") -> None:
         """Create a new torch with the given files."""
-        self.torch_dir.mkdir(parents=True, exist_ok=True)
-        self.files_dir.mkdir(parents=True, exist_ok=True)
+        if len(files) > MAX_FILE_COUNT:
+            raise ValueError(
+                f"Maximum {MAX_FILE_COUNT} files allowed, got {len(files)}"
+            )
 
-        # Generate torch ID
+        self.torch_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.files_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+
         now = datetime.now(timezone.utc)
         hash_input = f"{self.project}:{now.isoformat()}:{len(files)}"
         self._metadata = {
@@ -141,14 +256,8 @@ class NeuromorphicTorch:
             "direction": "outbound",
         }
 
-        # Copy files
         for f in files:
-            src = Path(f)
-            if not src.exists():
-                raise FileNotFoundError(f"File not found: {f}")
-            if src.is_dir():
-                raise ValueError(f"Directories not supported as torch files: {f}")
-            validate_filename(src.name)
+            src = validate_file_path(f)
             dst = self.files_dir / src.name
             shutil.copy2(src, dst)
             os.chmod(dst, 0o600)
@@ -187,30 +296,34 @@ Continue from this torch. Add your agent name with:
 
     def add_agent(self, agent_name: str) -> None:
         """Add an agent to the chain."""
-        if agent_name not in self.agents:
-            self.agents.append(agent_name)
+        if not agent_name or not agent_name.strip():
+            raise ValueError("Agent name must not be empty")
+        name = agent_name.strip()
+        if not re.match(r'^[a-zA-Z0-9_.\- ]+$', name):
+            raise ValueError(f"Invalid agent name: {agent_name!r}")
+        if name not in self.agents:
+            self.agents.append(name)
             self._metadata["agents"] = self.agents
             self._save_metadata()
             self._write_handoff()
 
     def add_file(self, file_path: str) -> None:
         """Add a file to an existing torch."""
-        src = Path(file_path)
-        if not src.exists():
-            raise FileNotFoundError(f"File not found: {file_path}")
-        if src.is_dir():
-            raise ValueError(f"Directories not supported: {file_path}")
-        validate_filename(src.name)
+        src = validate_file_path(file_path)
         dst = self.files_dir / src.name
         shutil.copy2(src, dst)
         os.chmod(dst, 0o600)
-        self._metadata["file_count"] = str(len(list(self.files_dir.iterdir())))
+        self._metadata["file_count"] = str(
+            len(list(self.files_dir.iterdir()))
+        )
         self._save_metadata()
 
     def set_direction(self, direction: str) -> None:
         """Set the handoff direction: 'outbound' or 'inbound'."""
         if direction not in ("outbound", "inbound"):
-            raise ValueError(f"Invalid direction: {direction!r}. Use 'outbound' or 'inbound'.")
+            raise ValueError(
+                f"Invalid direction: {direction!r}. Use 'outbound' or 'inbound'."
+            )
         self._metadata["direction"] = direction
         self._save_metadata()
         self._write_handoff()
@@ -225,7 +338,9 @@ Continue from this torch. Add your agent name with:
             "agents": self.agents,
             "file_count": self.file_count,
             "direction": self.direction,
-            "files": sorted([f.name for f in self.files_dir.iterdir()]) if self.files_dir.exists() else [],
+            "files": sorted(
+                [f.name for f in self.files_dir.iterdir()]
+            ) if self.files_dir.exists() else [],
         }
 
     @classmethod
@@ -247,17 +362,18 @@ def pack_torch(project: str, output_path: str | None = None) -> str:
         output_path = str(TORCH_DIR / f"{project}.tar.gz")
     with tarfile.open(output_path, "w:gz") as tar:
         tar.add(torch.torch_dir, arcname=project)
+    os.chmod(output_path, 0o600)
     return output_path
 
 
 def unpack_torch(archive_path: str, output_dir: str | None = None) -> str:
-    """Unpack a torch archive."""
+    """Unpack a torch archive, refusing members that escape output_dir."""
     if output_dir is None:
         output_dir = str(TORCH_DIR)
     output = Path(output_dir)
     output.mkdir(parents=True, exist_ok=True)
     with tarfile.open(archive_path, "r:gz") as tar:
-        tar.extractall(output)
+        _safe_extract(tar, output)
     return str(output)
 
 
@@ -273,7 +389,6 @@ def deploy_torch(project: str, repo_path: str) -> None:
     if not repo.is_dir():
         raise ValueError(f"Not a directory: {repo_path}")
 
-    # Copy files
     if torch.files_dir.exists():
         for f in torch.files_dir.iterdir():
             validate_filename(f.name)
@@ -281,7 +396,6 @@ def deploy_torch(project: str, repo_path: str) -> None:
             shutil.copy2(f, dst)
             os.chmod(dst, 0o600)
 
-    # Create session context
     status = torch.get_status()
     session_content = f"""# OpenCode Session — {project}
 ## Torch: {torch.torch_id}
@@ -344,7 +458,10 @@ def main():
     try:
         if command == "create":
             if len(sys.argv) < 4:
-                print("Usage: torch create <project> <file1> [file2...] [--description 'desc']")
+                print(
+                    "Usage: torch create <project> <file1> [file2...] "
+                    "[--description 'desc']"
+                )
                 sys.exit(1)
             project = sys.argv[2]
             files = []
@@ -407,7 +524,10 @@ def main():
                 print("No torches found.")
             else:
                 for t in torches:
-                    print(f"  {t['project']:30} {t['torch_id']}  ({t['file_count']} files, {len(t['agents'])} agents)")
+                    print(
+                        f"  {t['project']:30} {t['torch_id']}  "
+                        f"({t['file_count']} files, {len(t['agents'])} agents)"
+                    )
 
         elif command == "add-agent":
             if len(sys.argv) < 4:
@@ -430,7 +550,7 @@ def main():
             print(__doc__)
             sys.exit(1)
 
-    except (ValueError, FileNotFoundError) as e:
+    except (ValueError, FileNotFoundError, TorchError) as e:
         print(f"Error: {e}")
         sys.exit(1)
     except Exception as e:
