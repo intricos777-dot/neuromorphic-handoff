@@ -1,344 +1,440 @@
 #!/usr/bin/env python3
 """
-Neuromorphic Handoff Torch (Secured)
-=====================================
-Packages agent outputs into structured torches for cross-agent handoff.
-Supports Hermes -> OpenCode -> GitHub Copilot storage pipeline.
+torch.py — Bidirectional agent handoff system.
 
-Security fixes:
-- Path traversal prevention
-- Input validation
-- Safe subprocess handling
-- No shell injection
+A torch is a structured bundle that carries files + context between AI agents.
+Hermes lights it, OpenCode carries it, Copilot stores it in git — and back.
 
 Usage:
-    torch.py create <project> <files...>   - Create a new torch
-    torch.py pack <project>                - Pack torch into git-ready archive
-    torch.py commands <project>            - Output git commands for Copilot storage
-    torch.py status <project>              - Show torch status
+    torch create <project> <files...> [--description "desc"]
+    torch pack <project> [--output <path>]
+    torch unpack <archive> [--output <path>]
+    torch deploy <project> <repo_path>
+    torch status <project>
+    torch list
+    torch add-agent <project> <agent_name>
+    torch add-file <project> <file>
 """
 
-import os
-import sys
-import json
-import shutil
 import hashlib
-import subprocess
+import json
+import os
 import re
-from pathlib import Path
+import shutil
+import sys
+import tarfile
+import tempfile
 from datetime import datetime, timezone
-from typing import List, Dict, Optional
+from pathlib import Path
 
-TORCH_DIR = Path.home() / ".hermes" / "torches"
-MAX_PROJECT_LEN = 64
-MAX_FILE_COUNT = 100
-MAX_FILE_SIZE = 10 * 1024 * 1024  # 10MB
+# ------------------------------------------------------------------ constants
+
+TORCH_DIR = Path(os.environ.get("TORCH_DIR", Path.home() / ".hermes" / "torches"))
 ALLOWED_FILENAME_CHARS = re.compile(r'^[a-zA-Z0-9_.\-]+$')
+PROJECT_NAME_PATTERN = re.compile(r'^[a-zA-Z0-9_\-]+$')
 
-def validate_project_name(project: str) -> str:
-    """Validate and sanitize project name"""
-    if not project or len(project) > MAX_PROJECT_LEN:
-        raise ValueError(f"Project name must be 1-{MAX_PROJECT_LEN} characters")
-    if not re.match(r'^[a-zA-Z0-9_\-]+$', project):
-        raise ValueError("Project name may only contain alphanumeric, underscore, hyphen")
-    return project
+# ------------------------------------------------------------------ errors
 
-def validate_file_path(file_path: str, base_dir: Path = None) -> Path:
-    """Validate file path and prevent path traversal"""
-    src = Path(file_path).resolve()
-    
-    if base_dir:
-        try:
-            src.relative_to(base_dir.resolve())
-        except ValueError:
-            raise ValueError(f"File path outside allowed directory: {file_path}")
-    
-    if not src.exists():
-        raise FileNotFoundError(f"File not found: {file_path}")
-    
-    if not src.is_file():
-        raise ValueError(f"Not a regular file: {file_path}")
-    
-    if src.stat().st_size > MAX_FILE_SIZE:
-        raise ValueError(f"File too large (max {MAX_FILE_SIZE} bytes): {file_path}")
-    
-    # Validate filename
-    if not ALLOWED_FILENAME_CHARS.match(src.name):
-        raise ValueError(f"Invalid filename (only alphanumeric, underscore, dot, hyphen): {src.name}")
-    
-    return src
 
-class TorchMetadata:
-    """Metadata for a torch - describes the handoff context."""
-    
-    def __init__(self, project: str, files: List[str], description: str = ""):
-        self.project = validate_project_name(project)
-        self.files = files
-        self.description = description[:500] if description else ""
-        self.created_at = datetime.now(timezone.utc).isoformat()
-        self.torch_id = self._generate_id()
-        self.agents = ["Hermes"]
-        self.file_count = len(files)
-        
-    def _generate_id(self) -> str:
-        raw = f"{self.project}:{self.created_at}"
-        return hashlib.sha256(raw.encode()).hexdigest()[:16]
-    
-    def to_dict(self) -> Dict:
-        return {
-            "torch_id": self.torch_id,
-            "project": self.project,
-            "description": self.description,
-            "created_at": self.created_at,
-            "agents": self.agents,
-            "files": self.files,
-            "file_count": len(self.files)
-        }
+class TorchError(Exception):
+    """Base exception for torch operations."""
+    pass
+
+
+# ------------------------------------------------------------------ validation
+
+
+def validate_project_name(name: str) -> str:
+    """Validate project name — alphanumeric, underscore, hyphen only."""
+    if not name or not PROJECT_NAME_PATTERN.match(name):
+        raise ValueError(
+            f"Invalid project name: {name!r}. "
+            "Use only letters, numbers, underscores, and hyphens."
+        )
+    return name
+
+
+def validate_filename(filename: str) -> str:
+    """Validate filename — no path traversal, no shell metacharacters."""
+    if not ALLOWED_FILENAME_CHARS.match(filename):
+        raise ValueError(
+            f"Invalid filename: {filename!r}. "
+            "Use only letters, numbers, dots, underscores, and hyphens."
+        )
+    return filename
+
+
+# ------------------------------------------------------------------ torch class
 
 
 class NeuromorphicTorch:
-    """
-    A torch is a packaged handoff bundle containing:
-    - torch.toml (metadata)
-    - files/ (payload)
-    - handoff.md (instructions for next agent)
-    """
-    
+    """A bidirectional agent handoff bundle."""
+
     def __init__(self, project: str):
         self.project = validate_project_name(project)
-        self.torch_root = TORCH_DIR / self.project
-        self.metadata_file = self.torch_root / "torch.toml"
-        self.files_dir = self.torch_root / "files"
-        self.handoff_file = self.torch_root / "handoff.md"
-        self.metadata: Optional[TorchMetadata] = None
-        
-    def create(self, files: List[str], description: str = "") -> Path:
-        """Create a new torch from files."""
-        if len(files) > MAX_FILE_COUNT:
-            raise ValueError(f"Maximum {MAX_FILE_COUNT} files allowed")
-        
-        self.torch_root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.files_dir.mkdir(exist_ok=True, mode=0o700)
-        
-        copied = []
+        self.torch_dir = TORCH_DIR / self.project
+        self.metadata_file = self.torch_dir / "torch.toml"
+        self.handoff_file = self.torch_dir / "handoff.md"
+        self.files_dir = self.torch_dir / "files"
+        self._metadata: dict = {}
+        self._load_metadata()
+
+    def _load_metadata(self) -> None:
+        """Load metadata from torch.toml if it exists."""
+        if self.metadata_file.exists():
+            for line in self.metadata_file.read_text().splitlines():
+                line = line.strip()
+                if "=" in line and not line.startswith("#"):
+                    key, val = line.split("=", 1)
+                    self._metadata[key.strip()] = val.strip().strip('"')
+
+    def _save_metadata(self) -> None:
+        """Save metadata to torch.toml."""
+        self.torch_dir.mkdir(parents=True, exist_ok=True)
+        lines = [
+            f'torch_id = "{self._metadata.get("torch_id", "")}"',
+            f'project = "{self.project}"',
+            f'created_at = "{self._metadata.get("created_at", "")}"',
+            f'description = "{self._metadata.get("description", "")}"',
+            f'file_count = "{self._metadata.get("file_count", "0")}"',
+            f'agents = {json.dumps(self._metadata.get("agents", []))}',
+            f'direction = "{self._metadata.get("direction", "outbound")}"',
+        ]
+        self.metadata_file.write_text("\n".join(lines) + "\n")
+        os.chmod(self.metadata_file, 0o600)
+
+    @property
+    def torch_id(self) -> str:
+        return self._metadata.get("torch_id", "")
+
+    @property
+    def description(self) -> str:
+        return self._metadata.get("description", "")
+
+    @property
+    def agents(self) -> list:
+        return self._metadata.get("agents", [])
+
+    @property
+    def file_count(self) -> int:
+        return int(self._metadata.get("file_count", "0"))
+
+    @property
+    def direction(self) -> str:
+        return self._metadata.get("direction", "outbound")
+
+    def create(self, files: list[str], description: str = "") -> None:
+        """Create a new torch with the given files."""
+        self.torch_dir.mkdir(parents=True, exist_ok=True)
+        self.files_dir.mkdir(parents=True, exist_ok=True)
+
+        # Generate torch ID
+        now = datetime.now(timezone.utc)
+        hash_input = f"{self.project}:{now.isoformat()}:{len(files)}"
+        self._metadata = {
+            "torch_id": hashlib.sha256(hash_input.encode()).hexdigest()[:16],
+            "project": self.project,
+            "created_at": now.isoformat(),
+            "description": description,
+            "file_count": str(len(files)),
+            "agents": [],
+            "direction": "outbound",
+        }
+
+        # Copy files
         for f in files:
-            src = validate_file_path(f)
+            src = Path(f)
+            if not src.exists():
+                raise FileNotFoundError(f"File not found: {f}")
+            if src.is_dir():
+                raise ValueError(f"Directories not supported as torch files: {f}")
+            validate_filename(src.name)
             dst = self.files_dir / src.name
-            
-            # Prevent overwriting
-            if dst.exists():
-                raise FileExistsError(f"File already exists in torch: {src.name}")
-            
             shutil.copy2(src, dst)
             os.chmod(dst, 0o600)
-            copied.append(str(dst.relative_to(self.torch_root)))
-            print(f"[torch] Packed: {src.name}")
-        
-        self.metadata = TorchMetadata(self.project, copied, description)
-        self._write_metadata()
+
+        self._save_metadata()
         self._write_handoff()
-        
-        print(f"[torch] Created torch: {self.metadata.torch_id}")
-        print(f"[torch] Location: {self.torch_root}")
-        return self.torch_root
-    
-    def _write_metadata(self):
-        assert self.metadata is not None
-        # Escape TOML strings
-        desc = self.metadata.description.replace('"', '\\"').replace('\n', '\\n')
-        content = f"""# Torch Metadata
-# Auto-generated by Neuromorphic Handoff
 
-torch_id = "{self.metadata.torch_id}"
-project = "{self.metadata.project}"
-description = "{desc}"
-created_at = "{self.metadata.created_at}"
-agents = {json.dumps(self.metadata.agents)}
-files = {json.dumps(self.metadata.files)}
-file_count = {self.metadata.file_count}
-"""
-        self.metadata_file.write_text(content)
-        os.chmod(self.metadata_file, 0o600)
-    
-    def _write_handoff(self):
-        assert self.metadata is not None
-        desc = self.metadata.description.replace('\n', '\n  ')
-        content = f"""# Handoff: {self.metadata.project}
-## Torch ID: {self.metadata.torch_id}
+    def _write_handoff(self) -> None:
+        """Write the handoff.md file."""
+        content = f"""# Torch Handoff — {self.project}
 
-## Agent Chain
-{chr(10).join(f"- {a}" for a in self.metadata.agents)}
+## Torch ID
+{self.torch_id}
+
+## Created
+{self._metadata.get("created_at", "unknown")}
 
 ## Description
-{desc}
+{self.description}
 
-## Files in This Torch
-{chr(10).join(f"- `{f}`" for f in self.metadata.files)}
+## Files
+{self.file_count} file(s)
 
-## Instructions for Next Agent (Copilot)
-1. Clone or pull the target repository
-2. Copy files from `files/` into the repo at appropriate locations
-3. Review changes and commit with message:
-   ```
-   feat: handoff torch {self.metadata.torch_id} - {self.metadata.project}
-   
-   Source: {self.metadata.agents[-1]} agent
-   Files: {self.metadata.file_count}
-   ```
-4. Push to origin
+## Agent Chain
+{', '.join(self.agents) if self.agents else '(none yet)'}
 
-## Context
-This torch was generated at {self.metadata.created_at}.
+## Direction
+{self.direction}
+
+## Next Steps
+Continue from this torch. Add your agent name with:
+    torch add-agent {self.project} <agent_name>
 """
         self.handoff_file.write_text(content)
         os.chmod(self.handoff_file, 0o600)
-    
-    def pack(self) -> Path:
-        if not self.torch_root.exists():
-            raise FileNotFoundError(f"Torch not found: {self.torch_root}")
-        
-        archive_path = TORCH_DIR / f"{self.project}.torch"
-        shutil.make_archive(
-            str(archive_path.with_suffix("")),
-            "gztar",
-            root_dir=TORCH_DIR,
-            base_dir=self.project
-        )
-        os.chmod(archive_path, 0o600)
-        print(f"[torch] Packed: {archive_path}")
-        return archive_path
-    
-    def git_commands(self, repo_url: str, branch: str = "main") -> List[str]:
-        if not self.metadata:
-            raise ValueError("Torch not created yet")
-        
-        # Validate repo URL
-        if not re.match(r'^https?://[a-zA-Z0-9./\-_]+$', repo_url):
-            raise ValueError("Invalid repo URL")
-        if not re.match(r'^[a-zA-Z0-9_\-./]+$', branch):
-            raise ValueError("Invalid branch name")
-        
-        commit_msg = (
-            f"feat: handoff torch {self.metadata.torch_id} - {self.metadata.project}\n\n"
-            f"Source: {self.metadata.agents[-1]} agent\n"
-            f"Files: {self.metadata.file_count}\n"
-            f"Torch: {self.metadata.torch_id}"
-        )
-        
-        # Escape for shell safety
-        safe_commit = commit_msg.replace('"', '\\"').replace('`', '\\`').replace('$', '\\$')
-        safe_files_dir = str(self.files_dir).replace('"', '\\"')
-        
-        commands = [
-            "# Neuromorphic Handoff - Git Commands for Copilot",
-            f"# Torch: {self.metadata.torch_id}",
-            f"# Project: {self.metadata.project}",
-            "",
-            f"git clone {repo_url} /tmp/handoff-repo",
-            f"cd /tmp/handoff-repo",
-            f"git checkout {branch}",
-            "",
-            "# Copy torch files into repo (adjust paths as needed)",
-            f"cp -r {safe_files_dir}/* /tmp/handoff-repo/",
-            "",
-            "git add -A",
-            f'git commit -m "{safe_commit}"',
-            f"git push origin {branch}",
-            "",
-            "# Cleanup",
-            "cd ~",
-            "rm -rf /tmp/handoff-repo"
-        ]
-        return commands
-    
-    def status(self):
-        if not self.torch_root.exists():
-            print(f"[torch] No torch found for project: {self.project}")
-            return
-        
-        print(f"[torch] Project: {self.project}")
-        print(f"[torch] Location: {self.torch_root}")
-        
-        if self.metadata_file.exists():
-            print(f"[torch] Metadata: present")
-            print(self.metadata_file.read_text())
-        else:
-            print(f"[torch] Metadata: MISSING")
-        
-        if self.files_dir.exists():
-            files = list(self.files_dir.iterdir())
-            print(f"[torch] Files: {len(files)}")
-            for f in files:
-                size = f.stat().st_size
-                print(f"  - {f.name} ({size} bytes)")
-        
-        if self.handoff_file.exists():
-            print(f"[torch] Handoff: present")
+
+    def add_agent(self, agent_name: str) -> None:
+        """Add an agent to the chain."""
+        if agent_name not in self.agents:
+            self.agents.append(agent_name)
+            self._metadata["agents"] = self.agents
+            self._save_metadata()
+            self._write_handoff()
+
+    def add_file(self, file_path: str) -> None:
+        """Add a file to an existing torch."""
+        src = Path(file_path)
+        if not src.exists():
+            raise FileNotFoundError(f"File not found: {file_path}")
+        if src.is_dir():
+            raise ValueError(f"Directories not supported: {file_path}")
+        validate_filename(src.name)
+        dst = self.files_dir / src.name
+        shutil.copy2(src, dst)
+        os.chmod(dst, 0o600)
+        self._metadata["file_count"] = str(len(list(self.files_dir.iterdir())))
+        self._save_metadata()
+
+    def set_direction(self, direction: str) -> None:
+        """Set the handoff direction: 'outbound' or 'inbound'."""
+        if direction not in ("outbound", "inbound"):
+            raise ValueError(f"Invalid direction: {direction!r}. Use 'outbound' or 'inbound'.")
+        self._metadata["direction"] = direction
+        self._save_metadata()
+        self._write_handoff()
+
+    def get_status(self) -> dict:
+        """Return torch status as a dict."""
+        return {
+            "project": self.project,
+            "torch_id": self.torch_id,
+            "description": self.description,
+            "created_at": self._metadata.get("created_at", ""),
+            "agents": self.agents,
+            "file_count": self.file_count,
+            "direction": self.direction,
+            "files": sorted([f.name for f in self.files_dir.iterdir()]) if self.files_dir.exists() else [],
+        }
+
+    @classmethod
+    def load(cls, project: str) -> "NeuromorphicTorch":
+        """Load an existing torch."""
+        torch = cls(project)
+        if not torch.torch_dir.exists():
+            raise FileNotFoundError(f"Torch not found: {project}")
+        return torch
+
+
+# ------------------------------------------------------------------ pack/unpack
+
+
+def pack_torch(project: str, output_path: str | None = None) -> str:
+    """Pack a torch into a tar.gz archive."""
+    torch = NeuromorphicTorch.load(project)
+    if output_path is None:
+        output_path = str(TORCH_DIR / f"{project}.tar.gz")
+    with tarfile.open(output_path, "w:gz") as tar:
+        tar.add(torch.torch_dir, arcname=project)
+    return output_path
+
+
+def unpack_torch(archive_path: str, output_dir: str | None = None) -> str:
+    """Unpack a torch archive."""
+    if output_dir is None:
+        output_dir = str(TORCH_DIR)
+    output = Path(output_dir)
+    output.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(archive_path, "r:gz") as tar:
+        tar.extractall(output)
+    return str(output)
+
+
+# ------------------------------------------------------------------ deploy
+
+
+def deploy_torch(project: str, repo_path: str) -> None:
+    """Deploy a torch to a repository (copies files + creates session context)."""
+    torch = NeuromorphicTorch.load(project)
+    repo = Path(repo_path).resolve()
+    if not repo.exists():
+        raise FileNotFoundError(f"Repository not found: {repo_path}")
+    if not repo.is_dir():
+        raise ValueError(f"Not a directory: {repo_path}")
+
+    # Copy files
+    if torch.files_dir.exists():
+        for f in torch.files_dir.iterdir():
+            validate_filename(f.name)
+            dst = repo / f.name
+            shutil.copy2(f, dst)
+            os.chmod(dst, 0o600)
+
+    # Create session context
+    status = torch.get_status()
+    session_content = f"""# OpenCode Session — {project}
+## Torch: {torch.torch_id}
+## Started: {datetime.now(timezone.utc).isoformat()}
+
+## Context
+{torch.description}
+
+## Files Loaded
+{chr(10).join(f'- `{f}`' for f in status['files'])}
+
+## Agent Chain
+{', '.join(torch.agents) if torch.agents else '(none yet)'}
+
+## Direction
+{torch.direction}
+
+## Next Steps
+Continue from torch handoff {torch.torch_id}
+"""
+    session_file = repo / ".opencode_session.md"
+    session_file.write_text(session_content)
+    os.chmod(session_file, 0o600)
+
+
+# ------------------------------------------------------------------ status/list
+
+
+def get_torch_status(project: str) -> dict:
+    """Get status of a torch."""
+    torch = NeuromorphicTorch.load(project)
+    return torch.get_status()
+
+
+def list_torches() -> list[dict]:
+    """List all torches."""
+    if not TORCH_DIR.exists():
+        return []
+    result = []
+    for d in sorted(TORCH_DIR.iterdir()):
+        if d.is_dir():
+            try:
+                torch = NeuromorphicTorch.load(d.name)
+                result.append(torch.get_status())
+            except Exception:
+                pass
+    return result
+
+
+# ------------------------------------------------------------------ CLI
 
 
 def main():
     if len(sys.argv) < 2:
         print(__doc__)
         sys.exit(1)
-    
-    command = sys.argv[1].lower()
-    
+
+    command = sys.argv[1]
+
     try:
         if command == "create":
             if len(sys.argv) < 4:
-                print("Usage: torch.py create <project> <file1> [file2...]")
+                print("Usage: torch create <project> <file1> [file2...] [--description 'desc']")
                 sys.exit(1)
             project = sys.argv[2]
-            files = sys.argv[3:]
-            description = input("Description (optional): ").strip()[:500] if sys.stdin.isatty() else ""
-            
+            files = []
+            description = ""
+            i = 3
+            while i < len(sys.argv):
+                if sys.argv[i] == "--description" and i + 1 < len(sys.argv):
+                    description = sys.argv[i + 1]
+                    i += 2
+                else:
+                    files.append(sys.argv[i])
+                    i += 1
             torch = NeuromorphicTorch(project)
             torch.create(files, description)
-        
+            print(f"Created torch: {project} (id: {torch.torch_id})")
+
         elif command == "pack":
             if len(sys.argv) < 3:
-                print("Usage: torch.py pack <project>")
+                print("Usage: torch pack <project> [--output <path>]")
                 sys.exit(1)
             project = sys.argv[2]
-            torch = NeuromorphicTorch(project)
-            torch.pack()
-        
-        elif command == "commands":
+            output = None
+            if "--output" in sys.argv:
+                idx = sys.argv.index("--output")
+                if idx + 1 < len(sys.argv):
+                    output = sys.argv[idx + 1]
+            path = pack_torch(project, output)
+            print(f"Packed torch: {path}")
+
+        elif command == "unpack":
             if len(sys.argv) < 3:
-                print("Usage: torch.py commands <project> [repo_url] [branch]")
+                print("Usage: torch unpack <archive> [--output <path>]")
                 sys.exit(1)
-            project = sys.argv[2]
-            repo_url = sys.argv[3] if len(sys.argv) > 3 else "https://github.com/user/repo.git"
-            branch = sys.argv[4] if len(sys.argv) > 4 else "main"
-            
-            torch = NeuromorphicTorch(project)
-            torch.status()
-            
-            if torch.metadata:
-                print("\n" + "="*60)
-                print("GIT COMMANDS FOR COPILOT:")
-                print("="*60)
-                for cmd in torch.git_commands(repo_url, branch):
-                    print(cmd)
-        
+            archive = sys.argv[2]
+            output = None
+            if "--output" in sys.argv:
+                idx = sys.argv.index("--output")
+                if idx + 1 < len(sys.argv):
+                    output = sys.argv[idx + 1]
+            path = unpack_torch(archive, output)
+            print(f"Unpacked torch to: {path}")
+
+        elif command == "deploy":
+            if len(sys.argv) < 4:
+                print("Usage: torch deploy <project> <repo_path>")
+                sys.exit(1)
+            deploy_torch(sys.argv[2], sys.argv[3])
+            print(f"Deployed torch: {sys.argv[2]} -> {sys.argv[3]}")
+
         elif command == "status":
             if len(sys.argv) < 3:
-                print("Usage: torch.py status <project>")
+                print("Usage: torch status <project>")
                 sys.exit(1)
-            project = sys.argv[2]
-            torch = NeuromorphicTorch(project)
-            torch.status()
-        
+            status = get_torch_status(sys.argv[2])
+            print(json.dumps(status, indent=2))
+
+        elif command == "list":
+            torches = list_torches()
+            if not torches:
+                print("No torches found.")
+            else:
+                for t in torches:
+                    print(f"  {t['project']:30} {t['torch_id']}  ({t['file_count']} files, {len(t['agents'])} agents)")
+
+        elif command == "add-agent":
+            if len(sys.argv) < 4:
+                print("Usage: torch add-agent <project> <agent_name>")
+                sys.exit(1)
+            torch = NeuromorphicTorch.load(sys.argv[2])
+            torch.add_agent(sys.argv[3])
+            print(f"Added agent '{sys.argv[3]}' to torch: {sys.argv[2]}")
+
+        elif command == "add-file":
+            if len(sys.argv) < 4:
+                print("Usage: torch add-file <project> <file>")
+                sys.exit(1)
+            torch = NeuromorphicTorch.load(sys.argv[2])
+            torch.add_file(sys.argv[3])
+            print(f"Added file to torch: {sys.argv[2]}")
+
         else:
             print(f"Unknown command: {command}")
             print(__doc__)
             sys.exit(1)
-    
-    except (ValueError, FileNotFoundError, FileExistsError) as e:
-        print(f"[torch] ERROR: {e}")
+
+    except (ValueError, FileNotFoundError) as e:
+        print(f"Error: {e}")
         sys.exit(1)
     except Exception as e:
-        print(f"[torch] UNEXPECTED ERROR: {e}")
+        print(f"Unexpected error: {e}")
         sys.exit(1)
 
 
