@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Watermark: Living_Sin (intricos777-dot) + AI agents (Hermes, Lia, opencode) - collaborative work
 # Point ~/.hermes/scripts/torch at this repo's torch.py.
 #
 # The deployed path is a symlink, not a copy, so the repo stays the single

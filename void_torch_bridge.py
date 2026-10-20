@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Watermark: Living_Sin (intricos777-dot) + AI agents (Hermes, Lia, opencode) - collaborative work
 """
 void_torch_bridge.py — Connect Void workspace editor to the torch neuromorphic handoff system.
 
