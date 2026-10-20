@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
 # Watermark: Living_Sin (intricos777-dot) + AI agents (Hermes, Lia, opencode) - collaborative work
+# Copyright (c) 2026 Living Sin (intricos777-dot) + AI agents (Hermes, Lia, opencode) - collaborative work
+# Licensed under Living Sin Proprietary License (LSPL-1.0)
+# See LICENSE file for details.
 """Tests for void_torch_bridge.py and torch_mcp_server.py.
 
 These cover the Void ↔ torch integration: the HTTP client wrapper, the
