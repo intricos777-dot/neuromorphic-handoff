@@ -25,7 +25,7 @@ Single source of truth is `torch.py` in this repo. `~/.hermes/scripts/torch` is 
 
 ```bash
 ls -l ~/.hermes/scripts/torch
-# -> torch -> /home/livings/Projects/neuromorphic-handoff/torch.py
+# -> torch -> /home/sin/Projects/neuromorphic-handoff/torch.py
 ```
 
 This is deliberate. An earlier copy drifted from the committed file until they
@@ -256,9 +256,9 @@ entry requires an explicit `type` discriminator:
   "mcpServers": {
     "torch-handoff": {
       "type": "stdio",
-      "command": "/home/livings/Projects/void-bridge/.venv/bin/python",
-      "args": ["/home/livings/Projects/neuromorphic-handoff/torch_mcp_server.py"],
-      "env": { "VOID_BRIDGE_ROOT": "/home/livings/Projects" }
+      "command": "/home/sin/Projects/void-bridge/.venv/bin/python",
+      "args": ["/home/sin/Projects/neuromorphic-handoff/torch_mcp_server.py"],
+      "env": { "VOID_BRIDGE_ROOT": "/home/sin/Projects" }
     }
   }
 }
